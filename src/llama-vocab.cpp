@@ -401,6 +401,12 @@ struct llm_tokenizer_bpe : llm_tokenizer {
                     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
                 };
                 break;
+            case LLAMA_VOCAB_PRE_TYPE_BILGE:
+                regex_exprs = {
+                    // original regex from tokenizer.json (llama3 without the English contractions)
+                    "[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+                };
+                break;
             case LLAMA_VOCAB_PRE_TYPE_RAON:
                 regex_exprs = {
                     // regex from tokenizer.json (the CJK ranges are literal characters there), matched byte for byte in unicode_regex_split_custom()
@@ -2578,6 +2584,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             } else if (tokenizer_pre == "raon") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_RAON;
                 clean_spaces = false;
+            } else if (tokenizer_pre == "bilge") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_BILGE;
+                clean_spaces = false;
             } else if (
                     tokenizer_pre == "qwen35") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
@@ -4227,7 +4236,7 @@ int32_t llama_vocab::impl::detokenize(
     GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
 
     int32_t avail = text_len_max;
-    int32_t total = 0;
+    int64_t total = 0; // accumulate in 64-bit so an oversized token piece cannot wrap the size check below
 
     // remove the leading space
     bool remove_space = add_space_prefix;
@@ -4269,14 +4278,15 @@ int32_t llama_vocab::impl::detokenize(
     }
 
     if (total > text_len_max) {
-        return -total;
+        // a required size that does not fit int32_t can only come from a malformed vocab with oversized token pieces
+        return total > std::numeric_limits<int32_t>::max() ? std::numeric_limits<int32_t>::min() : -(int32_t) total;
     }
 
     if (clean_spaces) {
         text -= total;  // restart text
 
         // first pass: characters ?!.,  //TODO: where do these characters come from?
-        const int32_t total1 = total;
+        const int64_t total1 = total;
         total = total ? 1 : 0;
         for (int32_t i = 1; i < total1; ++i) {
             const char x = text[i];
@@ -4289,7 +4299,7 @@ int32_t llama_vocab::impl::detokenize(
         }
 
         // second pass: strip single apostrophe between spaces
-        const int32_t total2 = total;
+        const int64_t total2 = total;
         total = total ? 1 : 0;
         for (int32_t i = 1; i < total2; ++i) {
             const char x = text[i];
@@ -4301,7 +4311,7 @@ int32_t llama_vocab::impl::detokenize(
         }
 
         // third pass: apostrophe contractions  //NOTE: this makes sense?
-        const int32_t total3 = total;
+        const int64_t total3 = total;
         total = total ? 1 : 0;
         for (int32_t i = 1; i < total3; ++i) {
             const char x = text[i];
@@ -4330,7 +4340,7 @@ int32_t llama_vocab::impl::detokenize(
         }
     }
 
-    return total <= text_len_max ? total : -total;
+    return (int32_t) total;
 }
 
 void llama_vocab::impl::print_info() const {
@@ -4707,6 +4717,9 @@ std::string llama_vocab::detokenize(const std::vector<llama_token> & tokens, boo
     std::string text;
     text.resize(std::max(text.capacity(), tokens.size()));
     int32_t n_chars = detokenize(tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
+    if (n_chars == std::numeric_limits<int32_t>::min()) {
+        throw std::runtime_error("detokenize: output text too large, result exceeds int32_t limit");
+    }
     if (n_chars < 0) {
         text.resize(-n_chars);
         n_chars = detokenize(tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
